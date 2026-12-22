@@ -62,6 +62,11 @@ jobs:
               # uvicorn[standard]==0.16.0 与 websockets==9.1 在新版 pip 严格解析器下冲突，
               # 依赖声明保持不变，改用旧解析器完成安装。
               pip install --use-deprecated=legacy-resolver -r backend/requirements.txt
+              # paramiko 未固定 cryptography/bcrypt/pynacl 上限，pip 会拉到按 glibc 2.34+
+              # 构建的新 wheel（内含 _rust.abi3.so）。在构建层钉到 manylinux_2_17 版本，
+              # 依赖声明文件保持不变。
+              pip install --force-reinstall --no-deps \
+                "cryptography==3.4.8" "bcrypt==3.2.0" "pynacl==1.5.0"
               pip install "pyinstaller>=6"
               (cd backend && python -m unittest test_security -v)
               pyinstaller ztailog.spec
@@ -73,6 +78,19 @@ jobs:
         run: |
           file "dist/ztailog_linux_${{ matrix.arch }}"
           ls -lh "dist/ztailog_linux_${{ matrix.arch }}"
+
+      - name: Verify on glibc 2.28 (Rocky Linux 8, matching target hosts)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
+            rockylinux:8 bash -lc '
+              ZTAIL_AUTH_PASSWORD=ci-smoke-password /src/dist/ztailog_linux_${{ matrix.arch }} > /tmp/ztailog.log 2>&1 &
+              pid=$!
+              sleep 10
+              kill $pid 2>/dev/null || true
+              echo "--- startup log ---"
+              tail -25 /tmp/ztailog.log
+              ! grep -E "GLIBC_|ImportError|Traceback|Failed to execute" /tmp/ztailog.log
+            '
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
