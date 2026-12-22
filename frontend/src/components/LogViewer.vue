@@ -245,34 +245,20 @@
           点击"开始"按钮查看日志
         </div>
       </div>	  
-      <DynamicScroller
-        ref="scroller"
-        class="log-scroller"
-        :items="logLines"
-        :min-item-size="28"
-        key-field="id"
-        :emit-update="true"
-        :pooling="true"
-        >
-        <template v-slot="{ item, index, active }">
-	
-          <DynamicScrollerItem
-            :item="item"
-            :active="active"
-            :size-dependencies="[item.text]"
-            :data-index="index"
-          >
-
-            <div 
-              class="log-line"
-              v-html="enableHighlight ? highlightLine(item.text, { keyword: filterActive ? filterKeyword : '' }) : escapeHtml(item.text)"
-            />
-	
-          </DynamicScrollerItem>
-
-        </template>
-
-      </DynamicScroller>   
+      <!-- 原生滚动：虚拟滚动的动态高度在快滚时会因测量滞后出现行重叠，
+           这里只渲染最近 RENDER_LIMIT 行并用 v-memo 缓存已渲染的行 -->
+      <div ref="logContainer" class="log-scroller" @scroll.passive="onScroll">
+        <div v-if="truncated" class="log-truncated-tip">
+          仅显示最近 {{ RENDER_LIMIT }} 行，完整日志请使用"下载"
+        </div>
+        <div
+          v-for="item in visibleLines"
+          :key="item.id"
+          class="log-line"
+          v-memo="[item.html]"
+          v-html="item.html"
+        />
+      </div>
     </el-card>
   </div>
 </template>
@@ -286,8 +272,6 @@ import { escapeHtml, highlightLine } from '../utils/logHighlight'
 import { downloadFullLog, downloadCurrentLog } from '../utils/logDownload'
 import { createLineBuffer } from '../utils/logBuffer'
 import 'highlight.js/styles/atom-one-dark.css'  // 使用 atom-one-dark 主题，适合深色背景
-import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller'
-import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 
 
 const props = defineProps({
@@ -324,14 +308,34 @@ const linesToShow = ref(100)
 const autoScroll = ref(true)
 const enableHighlight = ref(true)
 
-// 修改 logLines 为对象数组，用于虚拟滚动
 const logLines = ref([])
 let nextId = 0
 const MAX_LOG_LINES = 50000
+// 原生滚动下同时渲染的行数上限（类似终端 scrollback），避免 DOM 过多
+const RENDER_LIMIT = 2000
+const visibleLines = computed(() =>
+  logLines.value.length > RENDER_LIMIT
+    ? logLines.value.slice(-RENDER_LIMIT)
+    : logLines.value
+)
+const truncated = computed(() => logLines.value.length > RENDER_LIMIT)
+
+// 渲染结果缓存到行对象上，避免滚动/追加时反复跑 highlight.js
+const renderLine = (text) => enableHighlight.value
+  ? highlightLine(text, { keyword: filterActive.value ? filterKeyword.value : '' })
+  : escapeHtml(text)
+
+// 用户是否停在底部；离开底部时不再强制跟随，便于往上翻历史
+const atBottom = ref(true)
+const onScroll = () => {
+  const el = logContainer.value
+  if (!el) return
+  atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+}
 
 // 添加日志行的函数
 const addLogLine = (text) => {
-  const newLine = { id: nextId++, text: text }
+  const newLine = { id: nextId++, text: text, html: renderLine(text) }
   
   // 保存到原始日志
   originalLogLines.value.push(newLine)
@@ -373,12 +377,17 @@ const filterActive = ref(false)
 const originalLogLines = ref([])  // 原始日志行
 const filteredCount = ref(0)
 
+// 高亮/过滤开关变化时重算可见行（一次性操作，滚动与追加时不再重算）
+watch([enableHighlight, filterActive], () => {
+  for (const line of visibleLines.value) {
+    line.html = renderLine(line.text)
+  }
+})
 
 
 // WebSocket相关
 let ws = null
 const isConnected = ref(false)
-const scroller = ref(null)
 
 
 // 消息缓冲与分行已抽离到 utils/logBuffer.js（可按终端行为做回归测试）
@@ -537,14 +546,13 @@ const clearLogs = () => {
   nextId = 0
   clearFilter()
 }
-// 滚动到底部函数
+// 滚动到底部函数（仅在用户停在底部时跟随，避免打断往上翻历史）
 const scrollToBottom = () => {
+  if (!autoScroll.value || !atBottom.value) return
   nextTick(() => {
-    if (scroller.value) {
-	  // 强制更新 scroller
-      scroller.value.$forceUpdate()
-      // 滚动到底部
-      scroller.value.scrollToBottom()
+    const el = logContainer.value
+    if (el && atBottom.value) {
+      el.scrollTop = el.scrollHeight
     }
   })
 }
@@ -1005,18 +1013,7 @@ onMounted(() => {
   }
   watch(logLines, () => {
   if (autoScroll.value && isConnected.value) {
-    // 使用多次 nextTick 确保 DOM 完全更新
-    nextTick(() => {
-      if (logContainer.value) {
-        logContainer.value.scrollTop = logContainer.value.scrollHeight
-      }
-      // 第二次确保，处理异步渲染
-      setTimeout(() => {
-        if (logContainer.value && autoScroll.value) {
-          logContainer.value.scrollTop = logContainer.value.scrollHeight
-        }
-      }, 50)
-    })
+    scrollToBottom()
   }
 }, { deep: false })
   
@@ -1103,19 +1100,20 @@ watch(currentLogType, handleTypeChange)
   min-height: 0;  /* 关键：允许 flex 子元素收缩 */
   height: 100%;
   background: #1e1e1e;
+  overflow-y: auto;
+  overflow-x: auto;
+  /* 原生滚动：行按文档流排布，快滚不会出现虚拟滚动的测量错位/文字重叠 */
 }
 
-/* 修复虚拟滚动重叠问题 */
-.log-scroller :deep(.vue-recycle-scroller) {
-  height: 100%;
-}
-
-.log-scroller :deep(.vue-recycle-scroller__item-wrapper) {
-  overflow: visible;
-}
-
-.log-scroller :deep(.vue-recycle-scroller__item-view) {
-  margin-bottom: 0;
+.log-truncated-tip {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: #e5c07b;
+  background: #2d2d2d;
+  border-bottom: 1px solid #444;
 }
 
 .log-line {
