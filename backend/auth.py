@@ -103,8 +103,12 @@ def cookie_options(secure=False):
     }
 
 
-def require_auth(request):
-    """FastAPI 依赖：所有 /api 路由共用。"""
+def require_auth(request: Request):
+    """FastAPI 依赖：所有 /api 路由共用。
+
+    必须显式注解为 Request，否则 FastAPI 会把无注解参数当成必填查询参数，
+    导致所有受保护路由返回 422。
+    """
     if HTTPException is None:
         raise RuntimeError('fastapi 未安装')
     user = verify_session(request.cookies.get(COOKIE_NAME))
