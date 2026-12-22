@@ -50,13 +50,15 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
             "${{ matrix.image }}" bash -lc '
               set -e
+              apt-get update -qq && apt-get install -y -qq binutils
               /opt/conda/bin/conda create -y -q -p /opt/py310 python=3.10 pip=23.3.2
               export PATH=/opt/py310/bin:$PATH
               python -V
               echo "container glibc: $(ldd --version | head -1)"
               LIBPY=/opt/py310/lib/libpython3.10.so.1.0
               test -f "$LIBPY"
-              (command -v readelf >/dev/null && readelf --version-info "$LIBPY" | grep -o "GLIBC_[0-9.]*" | sort -V | tail -3) || true
+              echo "libpython GLIBC requirements:"
+              readelf --version-info "$LIBPY" | grep -o "GLIBC_[0-9.]*" | sort -V | tail -3
               # uvicorn[standard]==0.16.0 与 websockets==9.1 在新版 pip 严格解析器下冲突，
               # 依赖声明保持不变，改用旧解析器完成安装。
               pip install --use-deprecated=legacy-resolver -r backend/requirements.txt
