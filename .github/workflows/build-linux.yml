@@ -67,6 +67,12 @@ jobs:
               # 依赖声明文件保持不变。
               pip install --force-reinstall --no-deps \
                 "cryptography==3.4.8" "bcrypt==3.2.0" "pynacl==1.5.0"
+              # uvicorn 0.16.0 的 websockets_impl 向 WebSocketCommonProtocol 传 logger=，
+              # 该参数从 websockets 10.0 才存在；requirements.txt 钉的 websockets==9.1
+              # 没有 logger 参数，运行期建 WebSocket 时抛 TypeError（日志流整条不可用）。
+              # 依赖声明保持不变，构建层钉到 uvicorn 0.16.0 声明的 websockets>=10 兼容版。
+              pip install --force-reinstall --no-deps "websockets==10.4"
+              python -c "import websockets; print('websockets', websockets.__version__)"
               pip install "pyinstaller>=6"
               (cd backend && python -m unittest test_security -v)
               pyinstaller ztailog.spec
@@ -100,7 +106,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: API smoke test (login + create host + list)
+      - name: API smoke test (login + create host + list + ws handshake)
         env:
           ZTAIL_AUTH_PASSWORD: ci-smoke-password
         run: |
@@ -138,6 +144,21 @@ jobs:
           curl -sS -w '\nHTTP:%{http_code}\n' -b /tmp/cj \
             http://127.0.0.1:60501/ztailog/api/hosts | tee /tmp/list.out
           grep -q 'HTTP:200' /tmp/list.out || status=1
+          echo "--- websocket handshake (log-stream regression guard) ---"
+          # uvicorn 0.16.0 传 logger= 给 WebSocketCommonProtocol，websockets==9.1 会
+          # 在建连时抛 TypeError；这里带 cookie 发起握手，期望拿到 101。
+          curl -sS -i -m 6 -b /tmp/cj \
+            -H 'Connection: Upgrade' \
+            -H 'Upgrade: websocket' \
+            -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+            -H 'Sec-WebSocket-Version: 13' \
+            http://127.0.0.1:60501/ztailog/ws/logs/1 > /tmp/ws.out 2>&1 || true
+          head -20 /tmp/ws.out
+          grep -q '101' /tmp/ws.out || status=1
+          if grep -qE 'Fatal error on Transport|TypeError' "$workdir/runtime.log"; then
+            echo "server log contains websocket errors"
+            status=1
+          fi
           kill $pid 2>/dev/null || true
           sleep 1
           echo "--- runtime log ---"
