@@ -100,18 +100,28 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Smoke check (start service and query auth status)
-        continue-on-error: true
+      - name: API smoke test (login + create host + list)
         env:
           ZTAIL_AUTH_PASSWORD: ci-smoke-password
         run: |
           ./dist/ztailog_linux_${{ matrix.arch }} > runtime.log 2>&1 &
           pid=$!
           sleep 8
-          curl -fsS http://127.0.0.1:60501/ztailog/api/auth/status
+          echo "--- login ---"
+          curl -fsS -c /tmp/cj -X POST http://127.0.0.1:60501/ztailog/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"ci-smoke-password"}'
+          echo
+          echo "--- create host (422 regression guard) ---"
+          curl -fsS -b /tmp/cj -X POST http://127.0.0.1:60501/ztailog/api/hosts \
+            -H 'Content-Type: application/json' \
+            -d '{"name":"smoke","host":"127.0.0.1","port":22,"username":"nobody","password":"","private_key":""}'
+          echo
+          echo "--- list hosts ---"
+          curl -fsS -b /tmp/cj http://127.0.0.1:60501/ztailog/api/hosts
           kill $pid 2>/dev/null || true
           echo "--- runtime log ---"
-          tail -30 runtime.log
+          tail -20 runtime.log
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
