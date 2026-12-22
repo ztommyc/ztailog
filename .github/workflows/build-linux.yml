@@ -187,6 +187,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      # gh release 需要 git 仓库上下文来推断 remote，必须先 checkout
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: ztailog-linux-*
@@ -201,13 +204,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG=latest
+          REPO="$GITHUB_REPOSITORY"
           NOTES="自动构建自 ${GITHUB_REF_NAME} (${GITHUB_SHA:0:7})，run ${GITHUB_RUN_ID}"
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" dist/ztailog_linux_* --clobber
-            gh release edit "$TAG" --notes "$NOTES"
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/ztailog_linux_* --clobber --repo "$REPO"
+            gh release edit "$TAG" --notes "$NOTES" --repo "$REPO"
           else
             gh release create "$TAG" dist/ztailog_linux_* \
-              --title "最新构建 (master)" --notes "$NOTES" --prerelease
+              --title "最新构建 (master)" --notes "$NOTES" --prerelease --repo "$REPO"
           fi
 
       # 打 v* tag 时额外发布一个带版本号的正式 release
@@ -215,4 +219,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/ztailog_linux_* --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/ztailog_linux_* --generate-notes --repo "$GITHUB_REPOSITORY"
