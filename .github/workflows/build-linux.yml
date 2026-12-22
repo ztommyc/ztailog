@@ -17,18 +17,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 用较老的 runner 压低 glibc 基线，保证产物能在旧版 Linux 上运行
+          # 在 manylinux2014 (CentOS 7 / glibc 2.17) 容器内打包，
+          # 保证产物能在 RedHat / 麒麟 / 欧拉等老 glibc 发行版上运行
           - arch: x86_64
             runner: ubuntu-22.04
+            image: quay.io/pypa/manylinux2014_x86_64
           - arch: aarch64
             runner: ubuntu-22.04-arm
+            image: quay.io/pypa/manylinux2014_aarch64
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -44,31 +42,33 @@ jobs:
           npm run build
           test -f dist/index.html
 
-      - name: Install Python dependencies and PyInstaller
-        run: |
-          # uvicorn[standard]==0.16.0 与 websockets==9.1 在新版 pip 严格解析器下冲突，
-          # 依赖声明保持不变，改用旧解析器完成安装。
-          python -m pip install "pip==23.3.2"
-          python -m pip install --use-deprecated=legacy-resolver -r backend/requirements.txt
-          python -m pip install "pyinstaller>=6"
+      - name: Verify Docker
+        run: docker version
 
-      - name: Report glibc baseline
+      - name: Build binary in manylinux2014 container (glibc 2.17 baseline)
         run: |
-          echo "runner glibc: $(ldd --version | head -1)"
-          LIBPY=$(python -c "import sysconfig, os; print(os.path.join(sysconfig.get_config_var('LIBDIR'), sysconfig.get_config_var('LDLIBRARY')))")
-          echo "libpython: $LIBPY"
-          readelf --version-info "$LIBPY" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -3
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
+            "${{ matrix.image }}" bash -lc '
+              set -e
+              export PATH=/opt/python/cp310-cp310/bin:$PATH
+              python -V
+              echo "container glibc: $(ldd --version | head -1)"
+              (command -v readelf >/dev/null && readelf --version-info /opt/python/cp310-cp310/lib/libpython3.10.so | grep -o "GLIBC_[0-9.]*" | sort -V | tail -3) || true
+              # uvicorn[standard]==0.16.0 与 websockets==9.1 在新版 pip 严格解析器下冲突，
+              # 依赖声明保持不变，改用旧解析器完成安装。
+              pip install "pip==23.3.2"
+              pip install --use-deprecated=legacy-resolver -r backend/requirements.txt
+              pip install "pyinstaller>=6"
+              (cd backend && python -m unittest test_security -v)
+              pyinstaller ztailog.spec
+              mv dist/ztailog "dist/ztailog_linux_${{ matrix.arch }}"
+              test -x "dist/ztailog_linux_${{ matrix.arch }}"
+            '
 
-      - name: Run security tests
-        working-directory: backend
-        run: python -m unittest test_security -v
-
-      - name: Package single executable
+      - name: Verify binary format
         run: |
-          pyinstaller ztailog.spec
-          mv dist/ztailog "dist/ztailog_linux_${{ matrix.arch }}"
           file "dist/ztailog_linux_${{ matrix.arch }}"
-          test -x "dist/ztailog_linux_${{ matrix.arch }}"
+          ls -lh "dist/ztailog_linux_${{ matrix.arch }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -94,7 +94,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
