@@ -1,6 +1,8 @@
 import hljs from 'highlight.js'
 
-const ANSI_PATTERN = /(?:\x1b\[|\u001b\[|\\e\[)[0-9;]*[mGK]/g
+// 终端会解析 ANSI 控制序列而不是把它们当文字显示，这里同样剥离：
+// 标准 CSI（ESC [ 参数 中间 终止符）、OSC（ESC ] ... BEL/ST）以及单字符 ESC 序列。
+const ANSI_PATTERN = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g
 
 const HTML_MAP = {
   '&': '&amp;',
@@ -28,15 +30,24 @@ const KEYWORD_RULES = [
 const replaceInTextNodes = (html, transform) =>
   html.split(/(<[^>]*>)/g).map((seg) => seg.startsWith('<') ? seg : transform(seg)).join('')
 
+// 只允许高亮用的 span / mark 标签，作为最后一道 XSS 兜底
+const stripUnsafeTags = (html) =>
+  html.replace(/<(?!\/?(?:span|mark)\b)[^>]*>/gi, '')
+
 export const highlightLine = (line, options = {}) => {
   if (!line) return ''
-  const escaped = escapeHtml(line)
+  // highlight.js 的 .value 本身已经是转义过的安全 HTML。必须传原始文本：
+  // 若先自行 escapeHtml，hljs 会再转义一次，v-html 就会把 &quot; &lt; &amp;
+  // 等实体当成字面文本显示，与 shell 终端输出不一致。
+  const raw = stripAnsi(line)
   let highlighted
   try {
-    highlighted = hljs.highlightAuto(escaped, ['accesslog', 'apache', 'nginx', 'json', 'shell']).value
+    highlighted = hljs.highlightAuto(raw, ['accesslog', 'apache', 'nginx', 'json', 'shell']).value
   } catch (e) {
-    highlighted = escaped
+    highlighted = escapeHtml(raw)
   }
+  // hljs 把单引号编码成 &#x27;，统一成 escapeHtml 使用的 &#39;，让关键词匹配对齐
+  highlighted = highlighted.replace(/&#x27;/g, '&#39;')
 
   highlighted = replaceInTextNodes(highlighted, (text) =>
     KEYWORD_RULES.reduce(
@@ -47,10 +58,11 @@ export const highlightLine = (line, options = {}) => {
 
   const keyword = options.keyword
   if (keyword) {
-    const regex = new RegExp(`(${escapeRegex(keyword)})`, 'gi')
+    // 文本节点是 HTML 编码后的，关键词同样编码后才能命中 " < > & ' 等字符
+    const regex = new RegExp(`(${escapeRegex(escapeHtml(keyword))})`, 'gi')
     highlighted = replaceInTextNodes(highlighted, (text) =>
       text.replace(regex, '<mark class="keyword-highlight">$1</mark>')
     )
   }
-  return highlighted
+  return stripUnsafeTags(highlighted)
 }

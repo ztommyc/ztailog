@@ -42,6 +42,15 @@ jobs:
           npm run build
           test -f dist/index.html
 
+      - name: Verify log rendering matches terminal
+        working-directory: frontend
+        run: |
+          # 校验日志行渲染只做一次 HTML 转义（不能出现 &quot; 被当字面文本显示），
+          # 同时保证 XSS 防护仍有效。esbuild 是 vite 的现有依赖，不改依赖声明。
+          ./node_modules/.bin/esbuild src/utils/logHighlight.js \
+            --bundle --platform=node --format=cjs --outfile=/tmp/logHighlight.cjs
+          node tests/logHighlight.test.cjs
+
       - name: Verify Docker
         run: docker version
 
