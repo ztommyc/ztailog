@@ -181,8 +181,8 @@ jobs:
           exit $status
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
     needs: build
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -192,7 +192,27 @@ jobs:
           pattern: ztailog-linux-*
           merge-multiple: true
           path: dist
-      - name: Publish release assets
+
+      # 每次 master 构建成功后自动滚动更新固定的 latest release，
+      # 无需手工打 tag；同名资产用 --clobber 覆盖。
+      - name: Publish rolling release (latest)
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=latest
+          NOTES="自动构建自 ${GITHUB_REF_NAME} (${GITHUB_SHA:0:7})，run ${GITHUB_RUN_ID}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/ztailog_linux_* --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/ztailog_linux_* \
+              --title "最新构建 (master)" --notes "$NOTES" --prerelease
+          fi
+
+      # 打 v* tag 时额外发布一个带版本号的正式 release
+      - name: Publish versioned release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/ztailog_linux_* --generate-notes
