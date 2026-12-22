@@ -284,6 +284,7 @@ import { Document, Refresh, Download, VideoPlay, VideoPause, ArrowDown,Search, F
 import api, { downloadApi } from '../stores/api'
 import { escapeHtml, highlightLine } from '../utils/logHighlight'
 import { downloadFullLog, downloadCurrentLog } from '../utils/logDownload'
+import { createLineBuffer } from '../utils/logBuffer'
 import 'highlight.js/styles/atom-one-dark.css'  // 使用 atom-one-dark 主题，适合深色背景
 import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
@@ -380,9 +381,7 @@ const isConnected = ref(false)
 const scroller = ref(null)
 
 
-// 消息缓冲变量
-let messageBuffer = ''  // 消息缓冲
-let bufferTimer = null  // 缓冲定时器
+// 消息缓冲与分行已抽离到 utils/logBuffer.js（可按终端行为做回归测试）
 
 const logPathInputRef = ref(null)
 
@@ -508,37 +507,24 @@ const getLogTypeName = () => {
 
 // 转义与高亮已抽离到 utils/logHighlight.js（含真正的 HTML 转义）
 
+// 把任意切块的数据重组成行：处理 \r\n 跨块、半行定时器补齐换行等问题
+const lineBuffer = createLineBuffer((line) => {
+  addLogLine(line)
+  if (autoScroll.value) {
+    scrollToBottom()
+  }
+}, { delay: 500 })
+
 // 处理完整的日志行（消息缓冲和重组）
 const processCompleteLines = (data) => {
-  const fullData = messageBuffer + data
-  const lines = fullData.split(/\r?\n/)
-  
-  messageBuffer = lines.pop() || ''
-  
-  if (messageBuffer) {
-    if (bufferTimer) clearTimeout(bufferTimer)
-    bufferTimer = setTimeout(() => {
-      if (messageBuffer) {
-        addLogLine(messageBuffer)
-        messageBuffer = ''
-        scrollToBottom()
-      }
-      bufferTimer = null
-    }, 500)
-  } else if (bufferTimer) {
-    clearTimeout(bufferTimer)
-    bufferTimer = null
-  }
-  
+  const lines = lineBuffer.push(data)
   lines.forEach(line => {
-    if (line !== undefined) {
-      const lastLine = logLines.value[logLines.value.length - 1]
-      if (!lastLine || lastLine.text !== line) {
-        addLogLine(line)
-      }
+    const lastLine = logLines.value[logLines.value.length - 1]
+    if (!lastLine || lastLine.text !== line) {
+      addLogLine(line)
     }
   })
-  
+
   if (autoScroll.value) {
     scrollToBottom()
   }
@@ -566,23 +552,14 @@ const scrollToBottom = () => {
 
 // 清空缓冲
 const flushBuffer = () => {
-  if (bufferTimer) {
-    clearTimeout(bufferTimer)
-    bufferTimer = null
-  }
-  if (messageBuffer && messageBuffer.trim()) {
-    addLogLine(messageBuffer)
-    messageBuffer = ''
+  if (lineBuffer.flush()) {
+    scrollToBottom()
   }
 }
 
 // 重置缓冲
 const resetBuffer = () => {
-  messageBuffer = ''
-  if (bufferTimer) {
-    clearTimeout(bufferTimer)
-    bufferTimer = null
-  }
+  lineBuffer.reset()
 }
 
 // 下载逻辑已抽离到 utils/logDownload.js

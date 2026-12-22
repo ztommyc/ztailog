@@ -46,10 +46,14 @@ jobs:
         working-directory: frontend
         run: |
           # 校验日志行渲染只做一次 HTML 转义（不能出现 &quot; 被当字面文本显示），
-          # 同时保证 XSS 防护仍有效。esbuild 是 vite 的现有依赖，不改依赖声明。
+          # 以及任意切块重组后不凭空多出空行。esbuild 是 vite 的现有依赖，
+          # 不改依赖声明。
           ./node_modules/.bin/esbuild src/utils/logHighlight.js \
             --bundle --platform=node --format=cjs --outfile=/tmp/logHighlight.cjs
+          ./node_modules/.bin/esbuild src/utils/logBuffer.js \
+            --bundle --platform=node --format=cjs --outfile=/tmp/logBuffer.cjs
           node tests/logHighlight.test.cjs
+          node tests/logBuffer.test.cjs
 
       - name: Verify Docker
         run: docker version
