@@ -1,0 +1,99 @@
+name: Build Linux binaries
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend (single-file HTML)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+
+      - name: Install Python dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt
+          python -m pip install "pyinstaller>=6"
+
+      - name: Run security tests
+        working-directory: backend
+        run: python -m unittest test_security -v
+
+      - name: Package single executable
+        run: |
+          pyinstaller ztailog.spec
+          mv dist/ztailog "dist/ztailog_linux_${{ matrix.arch }}"
+          file "dist/ztailog_linux_${{ matrix.arch }}"
+          test -x "dist/ztailog_linux_${{ matrix.arch }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ztailog-linux-${{ matrix.arch }}
+          path: dist/ztailog_linux_${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Smoke check (start service and query auth status)
+        continue-on-error: true
+        env:
+          ZTAIL_AUTH_PASSWORD: ci-smoke-password
+        run: |
+          ./dist/ztailog_linux_${{ matrix.arch }} > runtime.log 2>&1 &
+          pid=$!
+          sleep 8
+          curl -fsS http://127.0.0.1:60501/ztailog/api/auth/status
+          kill $pid 2>/dev/null || true
+          echo "--- runtime log ---"
+          tail -30 runtime.log
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ztailog-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/ztailog_linux_* --generate-notes
