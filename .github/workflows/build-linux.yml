@@ -17,14 +17,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # 在 manylinux2014 (CentOS 7 / glibc 2.17) 容器内打包，
+          # miniforge 的 conda Python 按 glibc 2.17 基线构建且带 libpython 共享库，
           # 保证产物能在 RedHat / 麒麟 / 欧拉等老 glibc 发行版上运行
           - arch: x86_64
             runner: ubuntu-22.04
-            image: quay.io/pypa/manylinux2014_x86_64
+            image: condaforge/miniforge3:latest
           - arch: aarch64
             runner: ubuntu-22.04-arm
-            image: quay.io/pypa/manylinux2014_aarch64
+            image: condaforge/miniforge3:latest
     steps:
       - uses: actions/checkout@v4
 
@@ -45,18 +45,20 @@ jobs:
       - name: Verify Docker
         run: docker version
 
-      - name: Build binary in manylinux2014 container (glibc 2.17 baseline)
+      - name: Build binary in miniforge container (glibc 2.17 baseline)
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
             "${{ matrix.image }}" bash -lc '
               set -e
-              export PATH=/opt/python/cp310-cp310/bin:$PATH
+              /opt/conda/bin/conda create -y -q -p /opt/py310 python=3.10 pip=23.3.2
+              export PATH=/opt/py310/bin:$PATH
               python -V
               echo "container glibc: $(ldd --version | head -1)"
-              (command -v readelf >/dev/null && readelf --version-info /opt/python/cp310-cp310/lib/libpython3.10.so | grep -o "GLIBC_[0-9.]*" | sort -V | tail -3) || true
+              LIBPY=/opt/py310/lib/libpython3.10.so.1.0
+              test -f "$LIBPY"
+              (command -v readelf >/dev/null && readelf --version-info "$LIBPY" | grep -o "GLIBC_[0-9.]*" | sort -V | tail -3) || true
               # uvicorn[standard]==0.16.0 与 websockets==9.1 在新版 pip 严格解析器下冲突，
               # 依赖声明保持不变，改用旧解析器完成安装。
-              pip install "pip==23.3.2"
               pip install --use-deprecated=legacy-resolver -r backend/requirements.txt
               pip install "pyinstaller>=6"
               (cd backend && python -m unittest test_security -v)
