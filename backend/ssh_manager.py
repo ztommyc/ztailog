@@ -7,6 +7,7 @@ import io
 import time
 import commands as cmd
 from crypto import decrypt
+import host_keys
 
 class SSHConnection:
     def __init__(self, host: str, port: int, username: str, password: str = None, private_key: str = None):
@@ -22,9 +23,9 @@ class SSHConnection:
         """建立SSH连接"""
         try:
             self.client = paramiko.SSHClient()
-            # 不再自动信任未知主机，改用系统 known_hosts 校验，避免 MITM
-            self.client.load_system_host_keys()
-            self.client.set_missing_host_key_policy(paramiko.RejectPolicy())
+            # 系统 known_hosts + 应用自己的 known_hosts；首次连接自动记录主机密钥
+            # （accept-new / TOFU），之后严格校验，密钥变更直接拒绝，避免 MITM。
+            host_keys.configure_host_keys(self.client)
             
             connect_kwargs = {
                 'hostname': self.host,
@@ -41,10 +42,13 @@ class SSHConnection:
             
             self.client.connect(**connect_kwargs)
             return True
+        except paramiko.BadHostKeyException as e:
+            print("主机密钥变更，拒绝连接（疑似中间人攻击或目标机重装）: %s" % e)
+            print("如确认合法，请从 %s 删除该主机记录后重试"
+                  % host_keys.get_known_hosts_path())
+            return False
         except Exception as e:
             print("SSH连接失败: %s" % e)
-            if 'not found in known_hosts' in str(e) or 'Unknown' in str(e):
-                print("提示: 请先把目标主机加入 ~/.ssh/known_hosts（ssh-keyscan 或首次 ssh 登录）")
             return False
     
     def disconnect(self):

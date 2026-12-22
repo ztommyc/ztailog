@@ -7,8 +7,11 @@ import base64
 import hashlib
 import hmac
 import os
+import shutil
+import tempfile
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault('ZTAIL_SECRET_KEY', 'unittest-only-secret-key')
 os.environ.setdefault('ZTAIL_SESSION_SECRET', 'unittest-only-session-secret')
@@ -16,6 +19,7 @@ os.environ.setdefault('ZTAIL_SESSION_SECRET', 'unittest-only-session-secret')
 import commands as cmd
 import crypto
 import auth
+import host_keys
 
 
 class CommandInjectionTests(unittest.TestCase):
@@ -135,6 +139,60 @@ class SessionAuthTests(unittest.TestCase):
         opts = auth.cookie_options()
         self.assertTrue(opts['httponly'])
         self.assertEqual(opts['samesite'], 'lax')
+
+
+class HostKeyPolicyTests(unittest.TestCase):
+    """应用级 known_hosts 的 TOFU 行为（需要 paramiko，CI 构建环境已安装）。"""
+
+    def setUp(self):
+        if host_keys.paramiko is None:
+            self.skipTest('paramiko 未安装')
+        self.tmp = tempfile.mkdtemp(prefix='ztailog-known-hosts-')
+        self.path = os.path.join(self.tmp, 'known_hosts')
+        self.policy = host_keys.TrustOnFirstUsePolicy(self.path)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_path_can_be_configured(self):
+        with mock.patch.dict(os.environ, {host_keys.PATH_ENV: '/tmp/custom-known-hosts'}):
+            self.assertEqual(host_keys.get_known_hosts_path(), '/tmp/custom-known-hosts')
+
+    def test_first_key_is_persisted(self):
+        key = host_keys.paramiko.RSAKey.generate(1024)
+        self.policy.missing_host_key(None, '10.0.0.1', key)
+        store = host_keys.paramiko.HostKeys()
+        store.load(self.path)
+        self.assertEqual(store.lookup('10.0.0.1').get(key.get_name()), key)
+
+    def test_changed_key_is_rejected_and_not_overwritten(self):
+        key1 = host_keys.paramiko.RSAKey.generate(1024)
+        key2 = host_keys.paramiko.RSAKey.generate(1024)
+        self.policy.missing_host_key(None, '10.0.0.1', key1)
+        with self.assertRaises(host_keys.paramiko.SSHException):
+            self.policy.missing_host_key(None, '10.0.0.1', key2)
+        store = host_keys.paramiko.HostKeys()
+        store.load(self.path)
+        self.assertEqual(store.lookup('10.0.0.1').get(key1.get_name()), key1)
+
+    def test_multiple_hosts_coexist(self):
+        k1 = host_keys.paramiko.RSAKey.generate(1024)
+        k2 = host_keys.paramiko.RSAKey.generate(1024)
+        self.policy.missing_host_key(None, '10.0.0.1', k1)
+        self.policy.missing_host_key(None, '10.0.0.2', k2)
+        store = host_keys.paramiko.HostKeys()
+        store.load(self.path)
+        self.assertEqual(store.lookup('10.0.0.1').get(k1.get_name()), k1)
+        self.assertEqual(store.lookup('10.0.0.2').get(k2.get_name()), k2)
+
+    def test_configure_installs_tofu_policy(self):
+        client = mock.MagicMock()
+        with mock.patch.dict(os.environ, {host_keys.PATH_ENV: self.path}):
+            host_keys.configure_host_keys(client)
+        client.load_system_host_keys.assert_called_once_with()
+        policy = client.set_missing_host_key_policy.call_args[0][0]
+        self.assertIsInstance(policy, host_keys.TrustOnFirstUsePolicy)
+        self.assertEqual(policy.path, self.path)
 
 
 if __name__ == '__main__':

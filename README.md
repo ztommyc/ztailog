@@ -387,8 +387,9 @@ ztailog/
 │   ├── auth.py              # 签名会话 cookie 与登录校验
 │   ├── commands.py          # 远程命令集中构造（shlex 引用 + 白名单）
 │   ├── crypto.py            # SSH 凭证本地加密存储
+│   ├── host_keys.py         # 应用级 known_hosts（首次连接自动信任 + 严格校验）
 │   ├── database.py         # SQLite 数据库模型
-│   ├── ssh_manager.py      # SSH 连接管理（known_hosts 校验）
+│   ├── ssh_manager.py      # SSH 连接管理
 │   ├── log_handlers.py     # 日志流处理器
 │   ├── migrate_db.py       # 字段/索引迁移与历史凭证加密
 │   ├── test_security.py    # 安全回归测试（unittest，无额外依赖）
@@ -532,11 +533,17 @@ cnpm install
 | `ZTAIL_CORS_ORIGINS` | 空（同源） | 逗号分隔的允许来源，如 `https://ops.example.com` |
 | `ZTAIL_HOST` | `127.0.0.1` | 监听地址，需要局域网/公网访问时显式设为 `0.0.0.0` |
 | `ZTAIL_PORT` | `60501` | 监听端口 |
+| `ZTAIL_KNOWN_HOSTS` | 程序目录下 `known_hosts` | 应用级主机密钥记录文件；首次连接自动写入 |
 
 部署要点：
 
 - 🔑 首次启动若未设置 `ZTAIL_AUTH_PASSWORD`，控制台会打印随机密码；生产环境务必显式设置。
-- 🐧 SSH 主机密钥改为 `known_hosts` 校验（不再是 `AutoAddPolicy`），首次使用请先把目标主机写入 `~/.ssh/known_hosts`。
+- 🐧 SSH 主机密钥采用 **首次连接自动信任 + 之后严格校验**（等价于 OpenSSH 的
+  `StrictHostKeyChecking=accept-new`，不再是 `AutoAddPolicy`）：新增主机直接连接即可，
+  无需提前在终端 `ssh` 或 `ssh-keyscan`。首次握手会把对方公钥记到应用自己的
+  `known_hosts`（默认与 `ztailog.db` 同目录，可用 `ZTAIL_KNOWN_HOSTS` 指定）；之后
+  密钥不一致会直接拒绝并打印提示，确认合法后删除该文件里对应记录再连。
+  该文件与数据库/密钥同目录，部署目录需对运行用户可写。
 - 💾 新增主机时密码/私钥加密后入库；历史明文数据执行 `python migrate_db.py --encrypt` 升级。
 - 🌐 默认只监听 `127.0.0.1`，建议前置 Nginx + HTTPS，并按需设置 `ZTAIL_COOKIE_SECURE=1`。
 - 👤 仍建议限制 SSH 用户为只读、定期更新凭证、备份 `ztailog.db` 与 `ztailog.key`。
