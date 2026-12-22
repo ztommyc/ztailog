@@ -104,24 +104,47 @@ jobs:
         env:
           ZTAIL_AUTH_PASSWORD: ci-smoke-password
         run: |
-          ./dist/ztailog_linux_${{ matrix.arch }} > runtime.log 2>&1 &
+          # 关闭 errexit，保证任何一步失败都能打印服务端日志
+          set +e
+          echo "--- dist/ contents before smoke (diagnostic) ---"
+          ls -l dist/ || true
+          # glibc 验证阶段在 root 容器里启动过二进制，会在 dist/ 留下 root 拥有的
+          # ztailog.db / ztailog.key。runner 用户复用同一目录时 INSERT 会因
+          # "attempt to write a readonly database" 返回 500，所以这里在干净且
+          # 可写的临时目录中运行副本，彻底隔离运行时数据。
+          workdir=$(mktemp -d)
+          cp "dist/ztailog_linux_${{ matrix.arch }}" "$workdir/ztailog"
+          chmod +x "$workdir/ztailog"
+          "$workdir/ztailog" > "$workdir/runtime.log" 2>&1 &
           pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
           sleep 8
+          status=0
+          grep -q 'Application startup complete' "$workdir/runtime.log" || status=1
           echo "--- login ---"
-          curl -fsS -c /tmp/cj -X POST http://127.0.0.1:60501/ztailog/api/auth/login \
+          curl -sS -w '\nHTTP:%{http_code}\n' -c /tmp/cj -X POST \
+            http://127.0.0.1:60501/ztailog/api/auth/login \
             -H 'Content-Type: application/json' \
-            -d '{"username":"admin","password":"ci-smoke-password"}'
-          echo
-          echo "--- create host (422 regression guard) ---"
-          curl -fsS -b /tmp/cj -X POST http://127.0.0.1:60501/ztailog/api/hosts \
+            -d '{"username":"admin","password":"ci-smoke-password"}' | tee /tmp/login.out
+          grep -q 'HTTP:200' /tmp/login.out || status=1
+          echo "--- create host (422/500 regression guard) ---"
+          curl -sS -w '\nHTTP:%{http_code}\n' -b /tmp/cj -X POST \
+            http://127.0.0.1:60501/ztailog/api/hosts \
             -H 'Content-Type: application/json' \
-            -d '{"name":"smoke","host":"127.0.0.1","port":22,"username":"nobody","password":"","private_key":""}'
-          echo
+            -d '{"name":"smoke","host":"127.0.0.1","port":22,"username":"nobody","password":"","private_key":""}' \
+            | tee /tmp/create.out
+          grep -q 'HTTP:200' /tmp/create.out || status=1
           echo "--- list hosts ---"
-          curl -fsS -b /tmp/cj http://127.0.0.1:60501/ztailog/api/hosts
+          curl -sS -w '\nHTTP:%{http_code}\n' -b /tmp/cj \
+            http://127.0.0.1:60501/ztailog/api/hosts | tee /tmp/list.out
+          grep -q 'HTTP:200' /tmp/list.out || status=1
           kill $pid 2>/dev/null || true
+          sleep 1
           echo "--- runtime log ---"
-          tail -20 runtime.log
+          tail -40 "$workdir/runtime.log"
+          echo "--- data dir ---"
+          ls -l "$workdir" || true
+          exit $status
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
