@@ -17,10 +17,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 用较老的 runner 压低 glibc 基线，保证产物能在旧版 Linux 上运行
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -50,6 +51,13 @@ jobs:
           python -m pip install "pip==23.3.2"
           python -m pip install --use-deprecated=legacy-resolver -r backend/requirements.txt
           python -m pip install "pyinstaller>=6"
+
+      - name: Report glibc baseline
+        run: |
+          echo "runner glibc: $(ldd --version | head -1)"
+          LIBPY=$(python -c "import sysconfig, os; print(os.path.join(sysconfig.get_config_var('LIBDIR'), sysconfig.get_config_var('LDLIBRARY')))")
+          echo "libpython: $LIBPY"
+          readelf --version-info "$LIBPY" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -3
 
       - name: Run security tests
         working-directory: backend
