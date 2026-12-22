@@ -5,6 +5,8 @@ import queue
 from typing import Optional, Dict, List
 import io
 import time
+import commands as cmd
+from crypto import decrypt
 
 class SSHConnection:
     def __init__(self, host: str, port: int, username: str, password: str = None, private_key: str = None):
@@ -20,7 +22,9 @@ class SSHConnection:
         """建立SSH连接"""
         try:
             self.client = paramiko.SSHClient()
-            self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            # 不再自动信任未知主机，改用系统 known_hosts 校验，避免 MITM
+            self.client.load_system_host_keys()
+            self.client.set_missing_host_key_policy(paramiko.RejectPolicy())
             
             connect_kwargs = {
                 'hostname': self.host,
@@ -30,15 +34,17 @@ class SSHConnection:
             }
             
             if self.password:
-                connect_kwargs['password'] = self.password
+                connect_kwargs['password'] = decrypt(self.password)
             elif self.private_key:
-                key = paramiko.RSAKey.from_private_key(io.StringIO(self.private_key))
+                key = paramiko.RSAKey.from_private_key(io.StringIO(decrypt(self.private_key)))
                 connect_kwargs['pkey'] = key
             
             self.client.connect(**connect_kwargs)
             return True
         except Exception as e:
-            print(f"SSH连接失败: {e}")
+            print("SSH连接失败: %s" % e)
+            if 'not found in known_hosts' in str(e) or 'Unknown' in str(e):
+                print("提示: 请先把目标主机加入 ~/.ssh/known_hosts（ssh-keyscan 或首次 ssh 登录）")
             return False
     
     def disconnect(self):
@@ -64,7 +70,7 @@ class SSHConnection:
     def get_docker_containers(self):
         """获取Docker容器列表"""
         # 使用更简单的命令格式
-        command = "docker ps -a --format '{{.Names}}|{{.ID}}|{{.Status}}|{{.Image}}'"
+        command = cmd.docker_containers()
         output, error = self.execute_command(command)
         print(f"Docker 命令输出: {output}")  # 调试输出
         print(f"Docker 命令错误: {error}")  # 调试输出
@@ -90,7 +96,7 @@ class SSHConnection:
     
     def get_podman_containers(self):
         """获取Podman容器列表"""
-        command = "podman ps --format 'table {{.Names}}|{{.ID}}|{{.Status}}|{{.Image}}'"
+        command = cmd.podman_containers()
         output, error = self.execute_command(command)
         if output:
             lines = output.strip().split('\n')
@@ -110,7 +116,7 @@ class SSHConnection:
     
     def get_k8s_namespaces(self):
         """获取K8s命名空间"""
-        command = "kubectl get namespaces -o jsonpath='{.items[*].metadata.name}'"
+        command = cmd.k8s_namespaces()
         output, error = self.execute_command(command)
         if output:
             return output.strip().split()
@@ -119,7 +125,7 @@ class SSHConnection:
     def get_k8s_pods(self, namespace='default'):
         """获取K8s Pod列表（包含状态和年龄）"""
         # 使用默认格式，kubectl 会自动显示友好的 AGE（如 5d, 2h, 30m）
-        command = f"kubectl -n {namespace} get pods --no-headers"
+        command = cmd.k8s_pods(namespace)
         output, error = self.execute_command(command)
         
         pods = []
@@ -146,7 +152,7 @@ class SSHConnection:
     def tail_log(self, log_path: str, lines: int = 100, channel_id: str = None):
         """实时跟踪文件日志"""
         # 使用 tail -f 命令，并确保使用正确的参数
-        command = f"tail -n {lines} -f {log_path}"
+        command = cmd.tail_file(log_path, lines)
         print(f"执行命令: {command}")
         return self._tail_command(command, channel_id)
     
@@ -159,7 +165,7 @@ class SSHConnection:
         
         # 1. 检查容器状态
         start = time.time()
-        status_cmd = f"docker inspect -f '{{{{.State.Status}}}}' {container_name}"
+        status_cmd = cmd.docker_inspect(container_name)
         status_output, _ = self.execute_command(status_cmd)
         status = status_output.strip() if status_output else ''
         elapsed = (time.time() - start) * 1000
@@ -167,17 +173,15 @@ class SSHConnection:
         
         # 2. 测试简单命令
         start = time.time()
-        test_cmd = f"docker ps -a --filter name={container_name} --format '{{.Status}}'"
+        test_cmd = cmd.docker_ps_filter(container_name)
         test_output, _ = self.execute_command(test_cmd)
         elapsed = (time.time() - start) * 1000
         print(f"[2] 测试 docker ps: {elapsed:.2f}ms")
         
         # 3. 测试 docker logs 命令
         start = time.time()
-        if status in ['exited', 'dead', 'created', 'stopped']:
-            command = f"docker logs --tail={lines} {container_name}"
-        else:
-            command = f"docker logs -f --tail={lines} {container_name}"
+        follow = status not in ['exited', 'dead', 'created', 'stopped']
+        command = cmd.docker_logs(container_name, lines, follow=follow)
         
         print(f"[3] 准备执行命令: {command}")
         elapsed = (time.time() - start) * 1000
@@ -198,14 +202,12 @@ class SSHConnection:
     def tail_podman_logs(self, container_name: str, lines: int = 100, channel_id: str = None):
         """实时跟踪Podman日志（支持已停止的容器）"""
         # 检查容器状态
-        status_cmd = f"podman inspect -f '{{{{.State.Status}}}}' {container_name}"
+        status_cmd = cmd.podman_inspect(container_name)
         status_output, _ = self.execute_command(status_cmd)
         status = status_output.strip() if status_output else ''
         
-        if status in ['exited', 'stopped']:
-            command = f"podman logs --tail={lines} {container_name}"
-        else:
-            command = f"podman logs -f --tail={lines} {container_name}"
+        follow = status not in ['exited', 'stopped']
+        command = cmd.podman_logs(container_name, lines, follow=follow)
         
         return self._tail_command(command, channel_id)
     
@@ -213,16 +215,13 @@ class SSHConnection:
         """查看K8s日志（支持已停止的Pod）"""
         # K8s 可以使用 --previous 查看已停止容器的日志
         # 先检查 Pod 状态
-        status_cmd = f"kubectl -n {namespace} get pod {pod_name} -o jsonpath='{{.status.phase}}'"
+        status_cmd = cmd.k8s_pod_phase(namespace, pod_name)
         status_output, _ = self.execute_command(status_cmd)
         status = status_output.strip() if status_output else ''
         
-        if status in ['Failed', 'Succeeded']:
-            # 已停止的 Pod，使用 --previous 查看之前容器的日志
-            command = f"kubectl -n {namespace} logs --previous --tail={lines} {pod_name}"
-        else:
-            # 运行中的 Pod，实时跟踪
-            command = f"kubectl -n {namespace} logs -f --tail={lines} {pod_name}"
+        stopped = status in ['Failed', 'Succeeded']
+        command = cmd.k8s_logs(namespace, pod_name, lines,
+                                follow=not stopped, previous=stopped)
         
         return self._tail_command(command, channel_id)
     
@@ -262,7 +261,7 @@ class SSHConnection:
         """检测文件是否为文本文件"""
         try:
             # 使用 file 命令检测文件类型
-            command = f"file -b --mime-type {file_path}"
+            command = cmd.file_mime(file_path)
             output, error = self.execute_command(command)
             
             if output:
@@ -303,7 +302,7 @@ class SSHConnection:
     def get_file_size(self, file_path: str) -> int:
         """获取文件大小（字节）"""
         try:
-            command = f"stat -c%s {file_path} 2>/dev/null || stat -f%z {file_path} 2>/dev/null"
+            command = cmd.file_size(file_path)
             output, error = self.execute_command(command)
             if output and output.strip().isdigit():
                 return int(output.strip())

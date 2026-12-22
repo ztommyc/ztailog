@@ -336,58 +336,81 @@ server {
 
 ## 🔧 API 接口
 
+所有端点均以 `/ztailog` 为前缀；除登录相关接口外，**都需要携带登录后的会话 cookie**，
+未认证返回 401。WebSocket 通过同源 cookie 校验握手，不再硬编码端口。
+
+### 认证
+
+| 方法 | 端点 | 说明 |
+| --- | --- | --- |
+| GET | `/ztailog/api/auth/status` | 查询登录状态（无需认证） |
+| POST | `/ztailog/api/auth/login` | 登录，下发 HttpOnly 签名 cookie |
+| POST | `/ztailog/api/auth/logout` | 退出登录 |
+
 ### 主机管理
 
-| 方法     | 端点                | 说明          |
-| ------ | ----------------- | ----------- |
-| GET    | `/api/hosts`      | 获取所有 SSH 主机 |
-| POST   | `/api/hosts`      | 添加 SSH 主机   |
-| GET    | `/api/hosts/{id}` | 获取主机详情      |
-| PUT    | `/api/hosts/{id}` | 更新主机        |
-| DELETE | `/api/hosts/{id}` | 删除主机        |
+| 方法 | 端点 | 说明 |
+| --- | --- | --- |
+| GET | `/ztailog/api/hosts` | 获取所有 SSH 主机 |
+| POST | `/ztailog/api/hosts` | 添加 SSH 主机 |
+| GET | `/ztailog/api/hosts/{id}` | 获取主机详情 |
+| POST | `/ztailog/api/hosts/{id}?action=update` | 更新主机 |
+| POST | `/ztailog/api/hosts/{id}/delete` | 逻辑删除主机 |
 
 ### 日志操作
 
-| 方法     | 端点                                        | 说明       |
-| ------ | ----------------------------------------- | -------- |
-| GET    | `/api/hosts/{id}/log-config`              | 获取日志配置   |
-| PUT    | `/api/hosts/{id}/log-config/{type}`       | 更新日志配置   |
-| GET    | `/api/hosts/{id}/containers/{type}`       | 获取容器列表   |
-| GET    | `/api/hosts/{id}/download`                | 下载日志文件   |
-| GET    | `/api/hosts/{id}/log-history`             | 获取日志路径历史 |
-| POST   | `/api/hosts/{id}/log-history`             | 保存日志路径   |
-| DELETE | `/api/hosts/{id}/log-history/{historyId}` | 删除历史     |
+| 方法 | 端点 | 说明 |
+| --- | --- | --- |
+| GET | `/ztailog/api/hosts/{id}/log-config` | 获取日志配置 |
+| POST | `/ztailog/api/hosts/{id}/log-config/{type}` | 更新日志配置 |
+| GET | `/ztailog/api/hosts/{id}/containers/{type}` | 获取容器/Pod 列表 |
+| GET | `/ztailog/api/hosts/{id}/files?path=...` | 远程目录列表 |
+| GET | `/ztailog/api/hosts/{id}/download?file_path=...` | 下载日志（>3MB 自动 zip，统一流式响应） |
+| GET | `/ztailog/api/hosts/{id}/log-history` | 获取日志路径历史 |
+| POST | `/ztailog/api/hosts/{id}/log-history?log_path=...` | 保存日志路径 |
+| POST | `/ztailog/api/hosts/{id}/log-history/{historyId}/delete` | 删除历史 |
+| POST | `/ztailog/api/hosts/{id}/log-history/clear` | 清空历史 |
+| GET | `/ztailog/api/hosts/{id}/test-file?file_path=...` | 测试文件是否存在 |
 
 ### WebSocket
 
-| 端点                                       | 说明    |
-| ---------------------------------------- | ----- |
-| `ws://localhost:60501/ws/logs/{host_id}` | 实时日志流 |
+| 端点 | 说明 |
+| --- | --- |
+| `ws(s)://<当前域名>/ztailog/ws/logs/{host_id}` | 实时日志流，跟随页面地址与反代路径 |
 
 ## 📁 项目结构
 
 ```
 ztailog/
 ├── backend/
-│   ├── app.py              # FastAPI 主应用
+│   ├── app.py              # FastAPI 主应用（认证依赖、API、WS、静态服务）
+│   ├── auth.py              # 签名会话 cookie 与登录校验
+│   ├── commands.py          # 远程命令集中构造（shlex 引用 + 白名单）
+│   ├── crypto.py            # SSH 凭证本地加密存储
 │   ├── database.py         # SQLite 数据库模型
-│   ├── ssh_manager.py      # SSH 连接管理
+│   ├── ssh_manager.py      # SSH 连接管理（known_hosts 校验）
 │   ├── log_handlers.py     # 日志流处理器
-│   ├── requirements.txt    # Python 依赖
-│   └── static/             # 构建后的前端文件
+│   ├── migrate_db.py       # 字段/索引迁移与历史凭证加密
+│   ├── test_security.py    # 安全回归测试（unittest，无额外依赖）
+│   ├── requirements.txt    # Python 依赖（本次未改动）
+│   └── static/             # 构建后的前端单文件
 ├── frontend/
 │   ├── src/
 │   │   ├── components/
 │   │   │   ├── HostManager.vue
+│   │   │   ├── LoginView.vue
 │   │   │   └── LogViewer.vue
+│   │   ├── utils/
+│   │   │   ├── logHighlight.js   # HTML 转义与关键词高亮
+│   │   │   └── logDownload.js    # 日志下载
 │   │   ├── App.vue
-│   │   └── main.js
+│   │   ├── main.js
+│   │   └── stores/api.js
 │   ├── index.html
 │   ├── package.json
 │   └── vite.config.js
-├── build.py                # 构建脚本
-├── Dockerfile              # Docker 构建文件
-├── docker-compose.yml      # Docker Compose 配置
+├── build.py / build.sh / ztailog.spec
+├── LICENSE
 └── README.md
 ```
 
@@ -495,23 +518,32 @@ cnpm install
 
 # 
 
-## 🔒 安全建议
+## 🔒 安全配置
 
-- 🔑 优先使用私钥认证而非密码
+加固后的默认行为与可配置项（均为环境变量，不需要新增依赖）：
 
-- 🔒 生产环境使用 HTTPS
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ZTAIL_AUTH_USER` | `admin` | 登录账号 |
+| `ZTAIL_AUTH_PASSWORD` | 启动时随机生成并打印 | 登录密码；未设置时每次启动随机，请从控制台读取 |
+| `ZTAIL_SESSION_SECRET` | 与凭证密钥共用 | 会话签名密钥 |
+| `ZTAIL_SECRET_KEY` | 本地 `ztailog.key` 文件 | 凭证加密主密钥，请备份且不要提交 |
+| `ZTAIL_COOKIE_SECURE` | 关闭 | 设为 `1` 时 cookie 加 Secure 标志（HTTPS 环境） |
+| `ZTAIL_CORS_ORIGINS` | 空（同源） | 逗号分隔的允许来源，如 `https://ops.example.com` |
+| `ZTAIL_HOST` | `127.0.0.1` | 监听地址，需要局域网/公网访问时显式设为 `0.0.0.0` |
+| `ZTAIL_PORT` | `60501` | 监听端口 |
 
-- 🔄 定期更新 SSH 凭证
+部署要点：
 
-- 👤 限制 SSH 用户权限为只读
+- 🔑 首次启动若未设置 `ZTAIL_AUTH_PASSWORD`，控制台会打印随机密码；生产环境务必显式设置。
+- 🐧 SSH 主机密钥改为 `known_hosts` 校验（不再是 `AutoAddPolicy`），首次使用请先把目标主机写入 `~/.ssh/known_hosts`。
+- 💾 新增主机时密码/私钥加密后入库；历史明文数据执行 `python migrate_db.py --encrypt` 升级。
+- 🌐 默认只监听 `127.0.0.1`，建议前置 Nginx + HTTPS，并按需设置 `ZTAIL_COOKIE_SECURE=1`。
+- 👤 仍建议限制 SSH 用户为只读、定期更新凭证、备份 `ztailog.db` 与 `ztailog.key`。
+- 🧹 历史版本误提交了 `node_modules` 与构建产物，在真实仓库中执行：
+  `git rm -r --cached frontend/node_modules backend/static/assets`（`.gitignore` 已补全）。
 
-- 🛡️ 使用防火墙限制 60501 端口访问
-
-- 📝 保持应用和依赖更新
-
-- 🔐 不要在代码中硬编码密码
-
-- 📁 定期备份 SQLite 数据库
+运行回归测试：`cd backend && python -m unittest test_security -v`
 
 ## 📊 性能优化
 

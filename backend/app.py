@@ -1,4 +1,4 @@
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Depends
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Depends, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse, HTMLResponse
@@ -15,6 +15,10 @@ import zipfile
 from database import SessionLocal, SSHHost, LogConfig, LogPathHistory, init_db
 from ssh_manager import SSHManager
 from log_handlers import stream_manager
+import commands as cmd
+from crypto import encrypt, decrypt
+from auth import (init_credentials, check_credentials, session_token, verify_session,
+                  require_auth, ws_authenticated, cookie_options, COOKIE_NAME)
 import uuid
 from datetime import datetime
 # ==================== 配置 ====================
@@ -60,16 +64,18 @@ print(f"CONTEXT_PATH: {CONTEXT_PATH}")
 app = FastAPI(title="Ztailog - 日志可视化平台")
 
 # CORS配置
+_ALLOWED_ORIGINS = [o.strip() for o in os.environ.get('ZTAIL_CORS_ORIGINS', '').split(',') if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
-# 初始化数据库
+# 初始化数据库与登录凭证
 init_db()
+init_credentials()
 
 # ==================== Pydantic模型 ====================
 class HostCreate(BaseModel):
@@ -98,7 +104,37 @@ class LogConfigUpdate(BaseModel):
     default_lines: int = 100
 
 # ==================== API路由 ====================
-@app.get(CONTEXT_PATH + "/api/hosts")
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.get(CONTEXT_PATH + "/api/auth/status")
+async def auth_status(request: Request):
+    """查询登录状态（无需认证）"""
+    return {"enabled": True,
+            "authenticated": bool(verify_session(request.cookies.get(COOKIE_NAME)))}
+
+
+@app.post(CONTEXT_PATH + "/api/auth/login")
+async def auth_login(payload: LoginRequest, response: Response):
+    """登录，成功后下发 HttpOnly 签名 cookie"""
+    if not check_credentials(payload.username, payload.password):
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    secure = os.environ.get('ZTAIL_COOKIE_SECURE') == '1'
+    response.set_cookie(value=session_token(payload.username),
+                        **cookie_options(secure=secure))
+    return {"message": "登录成功"}
+
+
+@app.post(CONTEXT_PATH + "/api/auth/logout")
+async def auth_logout(response: Response):
+    """退出登录"""
+    response.delete_cookie(COOKIE_NAME, path='/')
+    return {"message": "已退出登录"}
+
+@app.get(CONTEXT_PATH + "/api/hosts", dependencies=[Depends(require_auth)])
 async def get_hosts():
     """获取所有SSH主机"""
     db = SessionLocal()
@@ -118,7 +154,7 @@ async def get_hosts():
     finally:
         db.close()
 
-@app.get(CONTEXT_PATH + "/api/hosts/{host_id}")
+@app.get(CONTEXT_PATH + "/api/hosts/{host_id}", dependencies=[Depends(require_auth)])
 async def get_host(host_id: int):
     """获取单个主机详情"""
     db = SessionLocal()
@@ -140,7 +176,7 @@ async def get_host(host_id: int):
     finally:
         db.close()
 
-@app.post(CONTEXT_PATH + "/api/hosts")
+@app.post(CONTEXT_PATH + "/api/hosts", dependencies=[Depends(require_auth)])
 async def create_host(host: HostCreate):
     """创建SSH主机"""
     db = SessionLocal()
@@ -150,8 +186,8 @@ async def create_host(host: HostCreate):
             host=host.host,
             port=host.port,
             username=host.username,
-            password=host.password,
-            private_key=host.private_key
+            password=encrypt(host.password),
+            private_key=encrypt(host.private_key)
         )
         db.add(db_host)
         db.commit()
@@ -171,7 +207,7 @@ async def create_host(host: HostCreate):
     finally:
         db.close()
 
-@app.post(CONTEXT_PATH + "/api/hosts/{host_id}")
+@app.post(CONTEXT_PATH + "/api/hosts/{host_id}", dependencies=[Depends(require_auth)])
 async def update_host(host_id: int, host: HostUpdate, action: str = "update"):
     """更新SSH主机"""
     if action != "update":
@@ -186,6 +222,8 @@ async def update_host(host_id: int, host: HostUpdate, action: str = "update"):
             raise HTTPException(status_code=404, detail="主机不存在")
         
         for key, value in host.dict(exclude_unset=True).items():
+            if key in ('password', 'private_key') and value:
+                value = encrypt(value)
             setattr(db_host, key, value)
         
         db_host.updated_at = datetime.utcnow()
@@ -194,7 +232,7 @@ async def update_host(host_id: int, host: HostUpdate, action: str = "update"):
     finally:
         db.close()
 
-@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/delete")
+@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/delete", dependencies=[Depends(require_auth)])
 async def delete_host(host_id: int):
     """逻辑删除SSH主机"""
     db = SessionLocal()
@@ -240,7 +278,7 @@ async def delete_host(host_id: int):
     finally:
         db.close()
 
-@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/log-config")
+@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/log-config", dependencies=[Depends(require_auth)])
 async def get_log_config(host_id: int):
     """获取日志配置（只查未删除的）"""
     db = SessionLocal()
@@ -263,7 +301,7 @@ async def get_log_config(host_id: int):
     finally:
         db.close()
 
-@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-config/{log_type}")
+@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-config/{log_type}", dependencies=[Depends(require_auth)])
 async def update_log_config(host_id: int, log_type: str, config: LogConfigUpdate):
     """更新日志配置"""
     db = SessionLocal()
@@ -297,7 +335,7 @@ async def update_log_config(host_id: int, log_type: str, config: LogConfigUpdate
     finally:
         db.close()
 
-@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/containers/{container_type}")
+@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/containers/{container_type}", dependencies=[Depends(require_auth)])
 async def get_containers(host_id: int, container_type: str):
     """获取容器列表"""
     db = SessionLocal()
@@ -315,8 +353,8 @@ async def get_containers(host_id: int, container_type: str):
             'host': host.host,
             'port': host.port,
             'username': host.username,
-            'password': host.password,
-            'private_key': host.private_key
+            'password': decrypt(host.password),
+            'private_key': decrypt(host.private_key)
         })
         
         if not ssh_conn:
@@ -346,7 +384,7 @@ async def get_containers(host_id: int, container_type: str):
     finally:
         db.close()
 
-@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/files")
+@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/files", dependencies=[Depends(require_auth)])
 async def get_files(host_id: int, path: str = "/"):
     """获取文件列表"""
     db = SessionLocal()
@@ -359,14 +397,17 @@ async def get_files(host_id: int, path: str = "/"):
             'host': host.host,
             'port': host.port,
             'username': host.username,
-            'password': host.password,
-            'private_key': host.private_key
+            'password': decrypt(host.password),
+            'private_key': decrypt(host.private_key)
         })
         
         if not ssh_conn:
             raise HTTPException(status_code=500, detail="SSH连接失败")
         
-        command = f"ls -la {path}"
+        try:
+            command = cmd.list_files(path)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         output, error = ssh_conn.execute_command(command)
         if error:
             raise HTTPException(status_code=500, detail=error)
@@ -375,7 +416,7 @@ async def get_files(host_id: int, path: str = "/"):
     finally:
         db.close()
 
-@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/download")
+@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/download", dependencies=[Depends(require_auth)])
 async def download_file(host_id: int, file_path: str):
     """下载完整文件（大于3M自动压缩）"""
     db = SessionLocal()
@@ -388,15 +429,18 @@ async def download_file(host_id: int, file_path: str):
             'host': host.host,
             'port': host.port,
             'username': host.username,
-            'password': host.password,
-            'private_key': host.private_key
+            'password': decrypt(host.password),
+            'private_key': decrypt(host.private_key)
         })
         
         if not ssh_conn:
             raise HTTPException(status_code=500, detail="SSH连接失败")
         
         # 先获取文件大小
-        size_cmd = f"stat -c%s {file_path} 2>/dev/null || stat -f%z {file_path} 2>/dev/null"
+        try:
+            size_cmd = cmd.file_size(file_path)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         size_output, size_error = ssh_conn.execute_command(size_cmd)
         
         file_size = 0
@@ -430,8 +474,12 @@ async def download_file(host_id: int, file_path: str):
                 headers={"Content-Disposition": f"attachment; filename={zip_filename}"}
             )
         else:
-            # 文件小于3MB，直接下载
-            return {"content": content, "filename": filename}
+            # 文件小于3MB，直接以文本流下载（与 zip 分支保持一致的响应形态）
+            return StreamingResponse(
+                io.BytesIO(content.encode('utf-8', errors='ignore')),
+                media_type="text/plain; charset=utf-8",
+                headers={"Content-Disposition": "attachment; filename=%s" % filename}
+            )
             
     except Exception as e:
         print(f"下载文件错误: {e}")
@@ -442,6 +490,9 @@ async def download_file(host_id: int, file_path: str):
 # ==================== WebSocket路由 ====================
 @app.websocket(CONTEXT_PATH + "/ws/logs/{host_id}")
 async def websocket_logs(websocket: WebSocket, host_id: int):
+    if not ws_authenticated(websocket):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     
     stream_manager.set_event_loop(asyncio.get_event_loop())
@@ -451,7 +502,13 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
     try:
         while True:
             data = await websocket.receive_text()
-            message = json.loads(data)
+            try:
+                message = json.loads(data)
+                if not isinstance(message, dict) or 'type' not in message:
+                    raise ValueError('无效的消息格式')
+            except (ValueError, TypeError):
+                await websocket.send_text(json.dumps({"error": "无效的消息格式"}))
+                continue
             print(f"收到 WebSocket 消息: {message}")
             
             db = SessionLocal()
@@ -465,26 +522,30 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
                     'host': host.host,
                     'port': host.port,
                     'username': host.username,
-                    'password': host.password,
-                    'private_key': host.private_key
+                    'password': decrypt(host.password),
+                    'private_key': decrypt(host.private_key)
                 })
                 
                 if not ssh_conn:
                     await websocket.send_text(json.dumps({"error": "SSH连接失败"}))
                     continue
                 
-                if message['type'] == 'file':
-                    log_path = message['path']
+                if message.get('type') == 'file':
+                    log_path = message.get('path', '')
                     lines = message.get('lines', 100)
                     stream_id = f"file_{host_id}_{log_path.replace('/', '_')}"
                     
                     print(f"开始跟踪文件日志: {log_path}, 行数: {lines}")
                     
-                    test_cmd = f"test -f {log_path} && echo 'exists' || echo 'not exists'"
+                    try:
+                        test_cmd = cmd.file_exists(log_path)
+                    except ValueError as e:
+                        await websocket.send_text(json.dumps({"error": str(e)}))
+                        continue
                     test_output, test_error = ssh_conn.execute_command(test_cmd)
                     print(f"文件检查结果: {test_output}")
                     
-                    if 'not exists' in test_output:
+                    if cmd.MISSING_TOKEN in test_output:
                         await websocket.send_text(json.dumps({"error": f"文件不存在: {log_path}"}))
                         continue
                     
@@ -494,7 +555,11 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
                         }))
                         continue
                     
-                    channel = ssh_conn.tail_log(log_path, lines, stream_id)
+                    try:
+                        channel = ssh_conn.tail_log(log_path, lines, stream_id)
+                    except ValueError as e:
+                        await websocket.send_text(json.dumps({"error": str(e)}))
+                        continue
                     if channel:
                         stream_manager.add_stream(stream_id, ssh_conn, channel, 'file', message)
                         stream_manager.add_websocket(stream_id, websocket)
@@ -506,12 +571,16 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
                     else:
                         await websocket.send_text(json.dumps({"error": "无法创建日志流"}))
                 
-                elif message['type'] == 'docker':
-                    container = message['container']
+                elif message.get('type') == 'docker':
+                    container = message.get('container', '')
                     lines = message.get('lines', 100)
                     stream_id = f"docker_{host_id}_{container}"
                     
-                    channel = ssh_conn.tail_docker_logs(container, lines, stream_id)
+                    try:
+                        channel = ssh_conn.tail_docker_logs(container, lines, stream_id)
+                    except ValueError as e:
+                        await websocket.send_text(json.dumps({"error": str(e)}))
+                        continue
                     if channel:
                         stream_manager.add_stream(stream_id, ssh_conn, channel, 'docker', message)
                         stream_manager.add_websocket(stream_id, websocket)
@@ -523,12 +592,16 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
                     else:
                         await websocket.send_text(json.dumps({"error": "无法创建日志流"}))
                 
-                elif message['type'] == 'podman':
-                    container = message['container']
+                elif message.get('type') == 'podman':
+                    container = message.get('container', '')
                     lines = message.get('lines', 100)
                     stream_id = f"podman_{host_id}_{container}"
                     
-                    channel = ssh_conn.tail_podman_logs(container, lines, stream_id)
+                    try:
+                        channel = ssh_conn.tail_podman_logs(container, lines, stream_id)
+                    except ValueError as e:
+                        await websocket.send_text(json.dumps({"error": str(e)}))
+                        continue
                     if channel:
                         stream_manager.add_stream(stream_id, ssh_conn, channel, 'podman', message)
                         stream_manager.add_websocket(stream_id, websocket)
@@ -540,13 +613,17 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
                     else:
                         await websocket.send_text(json.dumps({"error": "无法创建日志流"}))
                 
-                elif message['type'] == 'k8s':
+                elif message.get('type') == 'k8s':
                     namespace = message.get('namespace', 'default')
-                    pod = message['pod']
+                    pod = message.get('pod', '')
                     lines = message.get('lines', 100)
                     stream_id = f"k8s_{host_id}_{namespace}_{pod}"
                     
-                    channel = ssh_conn.tail_k8s_logs(namespace, pod, lines, stream_id)
+                    try:
+                        channel = ssh_conn.tail_k8s_logs(namespace, pod, lines, stream_id)
+                    except ValueError as e:
+                        await websocket.send_text(json.dumps({"error": str(e)}))
+                        continue
                     if channel:
                         stream_manager.add_stream(stream_id, ssh_conn, channel, 'k8s', message)
                         stream_manager.add_websocket(stream_id, websocket)
@@ -558,7 +635,7 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
                     else:
                         await websocket.send_text(json.dumps({"error": "无法创建日志流"}))
                 
-                elif message['type'] == 'stop':
+                elif message.get('type') == 'stop':
                     if stream_id:
                         stream_manager.remove_stream(stream_id)
                         await websocket.send_text(json.dumps({
@@ -574,7 +651,7 @@ async def websocket_logs(websocket: WebSocket, host_id: int):
             stream_manager.remove_websocket(stream_id, websocket)
 
 # ==================== 日志历史 API ====================
-@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/log-history")
+@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/log-history", dependencies=[Depends(require_auth)])
 async def get_log_history(host_id: int):
     """获取主机的日志路径历史（只查未删除的）"""
     db = SessionLocal()
@@ -599,7 +676,7 @@ async def get_log_history(host_id: int):
     finally:
         db.close()
 
-@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-history")
+@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-history", dependencies=[Depends(require_auth)])
 async def add_log_history(host_id: int, log_path: str):
     """添加或更新日志路径历史"""
     db = SessionLocal()
@@ -633,7 +710,7 @@ async def add_log_history(host_id: int, log_path: str):
     finally:
         db.close()
 
-@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-history/{history_id}/delete")
+@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-history/{history_id}/delete", dependencies=[Depends(require_auth)])
 async def delete_log_history(host_id: int, history_id: int):
     """逻辑删除日志路径历史"""
     db = SessionLocal()
@@ -654,7 +731,7 @@ async def delete_log_history(host_id: int, history_id: int):
     finally:
         db.close()
 
-@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-history/clear")
+@app.post(CONTEXT_PATH + "/api/hosts/{host_id}/log-history/clear", dependencies=[Depends(require_auth)])
 async def clear_log_history(host_id: int):
     """逻辑清空主机的日志路径历史"""
     db = SessionLocal()
@@ -675,7 +752,7 @@ async def clear_log_history(host_id: int):
     finally:
         db.close()
 
-@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/test-file")
+@app.get(CONTEXT_PATH + "/api/hosts/{host_id}/test-file", dependencies=[Depends(require_auth)])
 async def test_file(host_id: int, file_path: str):
     """测试文件是否存在"""
     db = SessionLocal()
@@ -688,17 +765,20 @@ async def test_file(host_id: int, file_path: str):
             'host': host.host,
             'port': host.port,
             'username': host.username,
-            'password': host.password,
-            'private_key': host.private_key
+            'password': decrypt(host.password),
+            'private_key': decrypt(host.private_key)
         })
         
         if not ssh_conn:
             raise HTTPException(status_code=500, detail="SSH连接失败")
         
-        command = f"test -f {file_path} && echo 'exists' || echo 'not exists'"
+        try:
+            command = cmd.file_exists(file_path)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         output, error = ssh_conn.execute_command(command)
-        
-        return {"exists": "exists" in output, "path": file_path}
+
+        return {"exists": cmd.EXISTS_TOKEN in output, "path": file_path}
     finally:
         db.close()
 
@@ -742,5 +822,7 @@ else:
 # ==================== 启动入口 ====================
 if __name__ == "__main__":
     print(f"启动 Ztailog 服务器...")
-    print(f"访问地址: http://0.0.0.0:60501")
-    uvicorn.run(app, host="0.0.0.0", port=60501)
+    bind_host = os.environ.get('ZTAIL_HOST', '127.0.0.1')
+    bind_port = int(os.environ.get('ZTAIL_PORT', '60501'))
+    print(f"访问地址: http://{bind_host}:{bind_port}")
+    uvicorn.run(app, host=bind_host, port=bind_port)

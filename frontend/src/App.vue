@@ -1,5 +1,6 @@
 <template>
-  <div class="app-container">
+  <login-view v-if="authed === false" @logged-in="handleLoggedIn" />
+  <div v-else-if="authed === true" class="app-container">
     <el-container class="main-container">
       <!-- 左侧主机列表区域 -->
       <el-aside :width="sidebarWidth" class="sidebar" ref="sidebarRef">
@@ -36,6 +37,7 @@
             </a>
           </div>
           <div class="version">v1.0.0</div>
+          <el-button text size="small" class="logout-btn" @click="logout">退出登录</el-button>
         </div>		
 		
       </el-aside>
@@ -107,6 +109,7 @@
       </template>
     </el-dialog>
   </div>
+  <div v-else class="auth-loading">正在检查登录状态…</div>
 </template>
 
 <script setup>
@@ -115,6 +118,7 @@ import { ElMessage } from 'element-plus'
 import { Monitor, Plus, Connection } from '@element-plus/icons-vue'
 import HostManager from './components/HostManager.vue'
 import LogViewer from './components/LogViewer.vue'
+import LoginView from './components/LoginView.vue'
 import api from './stores/api'
 
 const hosts = ref([])
@@ -128,6 +132,30 @@ const sidebarWidth = ref('20%')
 const minWidth = 200  // 最小宽度 200px
 const maxWidthPercent = 40  // 最大宽度 40%
 const isResizing = ref(false)
+const authed = ref(null)
+
+const checkAuth = async () => {
+  try {
+    const response = await api.get('/auth/status')
+    authed.value = Boolean(response.data.authenticated)
+  } catch (error) {
+    authed.value = false
+  }
+}
+
+const handleLoggedIn = async () => {
+  authed.value = true
+  await loadHosts()
+}
+
+const logout = async () => {
+  try {
+    await api.post('/auth/logout')
+  } catch (error) {
+    console.error('退出登录失败', error)
+  }
+  authed.value = false
+}
 
 const newHost = ref({
   name: '',
@@ -246,14 +274,20 @@ const loadSavedWidth = () => {
 }
 
 onMounted(() => {
-  loadHosts()
+  checkAuth()
   loadSavedWidth()
+  window.addEventListener('ztailog:unauthorized', handleUnauthorized)
 })
+
+const handleUnauthorized = () => {
+  authed.value = false
+}
 
 onUnmounted(() => {
   if (isResizing.value) {
     stopResize()
   }
+  window.removeEventListener('ztailog:unauthorized', handleUnauthorized)
 })
 </script>
 
@@ -415,6 +449,19 @@ onUnmounted(() => {
 }
 
 /* 添加底部样式 */
+.auth-loading {
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #64748b;
+  font-size: 13px;
+}
+.logout-btn {
+  width: 100%;
+  margin-top: 8px;
+  color: #94a3b8 !important;
+}
 .sidebar-footer {
   padding: 16px;
   border-top: 1px solid #334155;

@@ -1,57 +1,36 @@
 #!/usr/bin/env python3
-import paramiko
-import time
+"""SSH 连通性手工自测。
 
-# SSH 配置
-host = "139.196.204.133"  # 替换为实际的主机
-port = 22
-username = "root"
-password = "20599Tommy"  # 替换为实际的密码
+连接参数全部来自环境变量，禁止把地址/账号/密码写进仓库。
+用法:
+  export ZTAIL_TEST_HOST=... ZTAIL_TEST_USER=... ZTAIL_TEST_PASSWORD=...
+  python test_ssh.py
+"""
+import os
+from ssh_manager import SSHConnection
 
-def test_ssh():
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    
+def main():
+    host = os.environ.get('ZTAIL_TEST_HOST')
+    user = os.environ.get('ZTAIL_TEST_USER')
+    if not host or not user:
+        print('请先设置 ZTAIL_TEST_HOST / ZTAIL_TEST_USER（以及密码或私钥）')
+        return
+    conn = SSHConnection(
+        host=host,
+        port=int(os.environ.get('ZTAIL_TEST_PORT', '22')),
+        username=user,
+        password=os.environ.get('ZTAIL_TEST_PASSWORD'),
+        private_key=os.environ.get('ZTAIL_TEST_PRIVATE_KEY'),
+    )
+    if not conn.connect():
+        print('连接失败')
+        return
     try:
-        print(f"连接到 {host}:{port}")
-        client.connect(hostname=host, port=port, username=username, password=password, timeout=10)
-        print("SSH 连接成功")
-        
-        # 测试执行命令
-        print("\n测试执行 tail 命令...")
-        channel = client.get_transport().open_session()
-        channel.exec_command("tail -10 /var/log/messages")
-        
-        # 读取输出
-        while True:
-            if channel.recv_ready():
-                data = channel.recv(1024).decode('utf-8')
-                if data:
-                    print(f"收到数据: {data}")
-                else:
-                    break
-            if channel.exit_status_ready():
-                print(f"命令退出状态: {channel.recv_exit_status()}")
-                break
-            time.sleep(0.1)
-        
-        print("\n测试实时跟踪...")
-        channel2 = client.get_transport().open_session()
-        channel2.exec_command("tail -f /var/log/messages")
-        
-        # 读取几行数据
-        for i in range(5):
-            if channel2.recv_ready():
-                data = channel2.recv(1024).decode('utf-8')
-                if data:
-                    print(f"实时数据 {i+1}: {data[:100]}")
-            time.sleep(2)
-        
-        channel2.close()
-        client.close()
-        
-    except Exception as e:
-        print(f"错误: {e}")
+        output, error = conn.execute_command('echo ztailog-ok')
+        print('输出:', output.strip())
+        print('错误:', error.strip())
+    finally:
+        conn.disconnect()
 
-if __name__ == "__main__":
-    test_ssh()
+if __name__ == '__main__':
+    main()

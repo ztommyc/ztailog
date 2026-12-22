@@ -1,11 +1,26 @@
+# 构建产物
 app.build
 app.dist
 build
 dist
+frontend/dist/
+backend/static/assets/
 nuitka-crash-report.xml
+
+# Python
 __pycache__/
+*.pyc
+*.pyo
+
+# 本地数据与密钥（切勿提交）
 ztailog.db
 ztailog.db.backup
-build.py
+ztailog.key
+.env
 *.spec
 .workflow
+build.py
+
+# 前端依赖（历史版本曾误提交，需执行 git rm -r --cached frontend/node_modules）
+node_modules/
+frontend/node_modules/

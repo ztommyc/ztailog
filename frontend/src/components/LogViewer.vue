@@ -265,7 +265,7 @@
 
             <div 
               class="log-line"
-              v-html="enableHighlight ? highlightLine(item.text) : escapeHtml(item.text)"
+              v-html="enableHighlight ? highlightLine(item.text, { keyword: filterActive ? filterKeyword : '' }) : escapeHtml(item.text)"
             />
 	
           </DynamicScrollerItem>
@@ -282,7 +282,8 @@ import { ref, onMounted, onUnmounted, watch, nextTick, computed } from 'vue'
 import { ElMessage, ElLoading, ElMessageBox } from 'element-plus'
 import { Document, Refresh, Download, VideoPlay, VideoPause, ArrowDown,Search, Filter } from '@element-plus/icons-vue'
 import api, { downloadApi } from '../stores/api'
-import hljs from 'highlight.js'
+import { escapeHtml, highlightLine } from '../utils/logHighlight'
+import { downloadFullLog, downloadCurrentLog } from '../utils/logDownload'
 import 'highlight.js/styles/atom-one-dark.css'  // 使用 atom-one-dark 主题，适合深色背景
 import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
@@ -325,6 +326,7 @@ const enableHighlight = ref(true)
 // 修改 logLines 为对象数组，用于虚拟滚动
 const logLines = ref([])
 let nextId = 0
+const MAX_LOG_LINES = 50000
 
 // 添加日志行的函数
 const addLogLine = (text) => {
@@ -342,6 +344,14 @@ const addLogLine = (text) => {
     }
   } else {
     logLines.value.push(newLine)
+  }
+
+  if (originalLogLines.value.length > MAX_LOG_LINES) {
+    originalLogLines.value.splice(0, originalLogLines.value.length - MAX_LOG_LINES)
+    const minId = originalLogLines.value[0].id
+    if (logLines.value.length && logLines.value[0].id < minId) {
+      logLines.value = logLines.value.filter(line => line.id >= minId)
+    }
   }
 }
 
@@ -496,64 +506,7 @@ const getLogTypeName = () => {
   return map[currentLogType.value]
 }
 
-// HTML 转义
-const escapeHtml = (text) => {
-/*   const map = {
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  }
-  return text.replace(/[&<>"']/g, (m) => map[m]) */
-  return text.replace(
-        /(?:\x1b\[|\u001b\[|\\e\[)[0-9;]*[mGK]/g, 
-        ''
-    );
-}
-
-// 使用 highlight.js 高亮单行
-// 自定义关键词高亮（叠加在 highlight.js 之上）
-const highlightLine = (line) => {
-  if (!line) return ''
-  
-  // 先转义 HTML
-  let escaped = escapeHtml(line)
-  
-  // 使用 highlight.js 进行基础语法高亮
-  let highlighted = escaped
-  try {
-    const result = hljs.highlightAuto(escaped, ['accesslog', 'apache', 'nginx', 'json', 'shell'])
-    highlighted = result.value
-  } catch (e) {
-    console.warn('高亮失败:', e)
-    highlighted = escaped
-  }
-  
-  // 自定义关键词高亮（错误、警告、成功等）
-  const customKeywords = [
-    { pattern: /\b(error|fail|failed|exception|fatal|critical|panic|err)\b/gi, class: 'hljs-error-keyword' },
-    { pattern: /\b(warning|warn|alert)\b/gi, class: 'hljs-warning-keyword' },
-    { pattern: /\b(success|done|completed|ok|succeeded|started)\b/gi, class: 'hljs-success-keyword' },
-    { pattern: /\b(info|information|notice)\b/gi, class: 'hljs-info-keyword' }
-  ]
-  
-  customKeywords.forEach(rule => {
-    highlighted = highlighted.replace(rule.pattern, (match) => {
-      return `<span class="${rule.class}">${match}</span>`
-    })
-  })
- 
-
-  // 添加关键词高亮
-  if (filterActive.value && filterKeyword.value) {
-    const keyword = filterKeyword.value
-    const regex = new RegExp(`(${escapeRegex(keyword)})`, 'gi')
-    highlighted = highlighted.replace(regex, '<mark class="keyword-highlight">$1</mark>')
-  }
- 
-  return highlighted
-}
+// 转义与高亮已抽离到 utils/logHighlight.js（含真正的 HTML 转义）
 
 // 处理完整的日志行（消息缓冲和重组）
 const processCompleteLines = (data) => {
@@ -632,201 +585,26 @@ const resetBuffer = () => {
   }
 }
 
-// 获取本地时间字符串（YYYYMMDD_HHMMSS）
-const getLocalTimestamp = () => {
-  const now = new Date()
-  const pad = (n) => String(n).padStart(2, '0')
-  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
-}
+// 下载逻辑已抽离到 utils/logDownload.js
+const downloadContext = () => ({
+  ElMessage, ElLoading, downloadApi,
+  host: props.host,
+  currentLogType: currentLogType.value,
+  logPath: logPath.value,
+  logLines: logLines.value,
+  selectedContainer: selectedContainer.value,
+  selectedNamespace: selectedNamespace.value,
+  selectedPod: selectedPod.value,
+  getLogTypeName
+})
 
-// 下载处理函数
 const handleDownload = async (command) => {
+  const ctx = downloadContext()
   if (command === 'current') {
-    downloadCurrentLog()
+    downloadCurrentLog(ctx)
   } else if (command === 'full') {
-    await downloadFullLog()
+    await downloadFullLog(ctx)
   }
-}
-
-// 下载全量文件（支持大文件自动压缩）
-const downloadFullLog = async () => {
-  // 检查是否为文件日志
-  if (currentLogType.value !== 'file') {
-    ElMessage.warning('仅支持下载文件日志')
-    return
-  }
-  
-  // 检查是否已输入日志路径
-  if (!logPath.value) {
-    ElMessage.warning('请输入日志路径')
-    return
-  }
-  
-  // 显示加载提示
-  const loading = ElLoading.service({
-    lock: true,
-    text: '正在下载文件，请稍候...',
-    background: 'rgba(0, 0, 0, 0.7)',
-    spinner: 'el-icon-loading'
-  })
-  
-  try {
-    // 发起下载请求，使用 downloadApi 实例（responseType: 'blob'）
-    const response = await downloadApi.get(`/hosts/${props.host.id}/download`, {
-      params: { file_path: logPath.value },
-      timeout: 300000, // 5分钟超时，适合大文件
-      onDownloadProgress: (progressEvent) => {
-        if (progressEvent.total) {
-          const percent = (progressEvent.loaded / progressEvent.total * 100).toFixed(0)
-          loading.setText(`正在下载文件: ${percent}%`)
-        }
-      }
-    })
-    
-    // 关闭加载提示
-    loading.close()
-    
-    // 生成安全文件名（将路径中的斜杠替换为横线）
-    const safePath = logPath.value.replace(/\//g, '-').replace(/^-/, '')
-    const timestamp = getLocalTimestamp()
-    
-    // 获取响应内容类型
-    const contentType = response.headers['content-type'] || response.headers['Content-Type']
-    let filename
-    
-    // 根据内容类型决定文件扩展名
-    if (contentType && contentType.includes('application/zip')) {
-      // 压缩文件
-      filename = `${props.host.host}_${safePath}_${timestamp}.zip`
-    } else {
-      // 普通文本文件
-      filename = `${props.host.host}_full_${safePath}_${timestamp}.log`
-    }
-    
-    // 创建 Blob 对象
-    const blob = new Blob([response.data], { type: contentType || 'text/plain' })
-    
-    // 创建下载链接
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    document.body.appendChild(a)
-    a.click()
-    
-    // 清理
-    setTimeout(() => {
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
-    }, 100)
-    
-    // 显示成功消息
-    const fileSize = (blob.size / 1024 / 1024).toFixed(2)
-    if (contentType && contentType.includes('application/zip')) {
-      ElMessage.success(`文件已压缩下载成功，压缩后大小: ${fileSize} MB`)
-    } else {
-      ElMessage.success(`文件下载成功，大小: ${fileSize} MB`)
-    }
-    
-  } catch (error) {
-    // 关闭加载提示
-    loading.close()
-    
-    console.error('下载失败:', error)
-    
-    // 处理不同类型的错误
-    let errorMsg = '下载失败'
-    if (error.response) {
-      // 服务器返回错误
-      if (error.response.data instanceof Blob) {
-        // 尝试读取 Blob 中的错误信息
-        const text = await error.response.data.text()
-        try {
-          const json = JSON.parse(text)
-          errorMsg = json.detail || errorMsg
-        } catch {
-          errorMsg = text || errorMsg
-        }
-      } else if (error.response.data?.detail) {
-        errorMsg = error.response.data.detail
-      }
-    } else if (error.code === 'ECONNABORTED') {
-      errorMsg = '下载超时，文件可能过大，请重试'
-    } else if (error.message) {
-      errorMsg = error.message
-    }
-    
-    ElMessage.error(errorMsg)
-  }
-}
-
-// 下载当前查看的日志（增量日志，支持所有类型）
-const downloadCurrentLog = () => {
-  if (logLines.value.length === 0) {
-    ElMessage.warning('暂无日志内容')
-    return
-  }
-  
-  let filename = ''
-  const timestamp = getLocalTimestamp()
-  const hostName = props.host.host
-  
-  // 根据日志类型生成不同的文件名
-  switch (currentLogType.value) {
-    case 'file':
-      const safePath = logPath.value.replace(/\//g, '-').replace(/^-/, '')
-      filename = `${hostName}_realtime_${safePath}_${timestamp}.log`
-      break
-    case 'docker':
-      const dockerName = selectedContainer.value || 'unknown'
-      filename = `${hostName}_realtime_docker_${dockerName}_${timestamp}.log`
-      break
-    case 'podman':
-      const podmanName = selectedContainer.value || 'unknown'
-      filename = `${hostName}_realtime_podman_${podmanName}_${timestamp}.log`
-      break
-    case 'k8s':
-      const k8sNamespace = selectedNamespace.value || 'default'
-      const k8sPod = selectedPod.value || 'unknown'
-      filename = `${hostName}_realtime_k8s_${k8sNamespace}_${k8sPod}_${timestamp}.log`
-      break
-    default:
-      filename = `${hostName}_realtime_log_${timestamp}.log`
-  }
-  
-  // 添加日志头信息
-  const header = `# Ztailog 日志导出
-# 主机: ${props.host.name} (${props.host.host})
-# 日志类型: ${getLogTypeName()}
-# 导出时间: ${new Date().toLocaleString()}
-# 日志行数: ${logLines.value.length}
-# ${'-'.repeat(60)}\n\n`
-   // 修复：提取日志文本内容
-  let contentLines = []
-  for (const line of logLines.value) {
-    if (typeof line === 'string') {
-      contentLines.push(line)
-    } else if (line && typeof line === 'object') {
-      // 对象格式，取 text 字段
-      contentLines.push(line.text || JSON.stringify(line))
-    } else {
-      contentLines.push(String(line))
-    }
-  } 
-  const content = header + contentLines.join('\n')
-  
-  // 下载文件
-  const blob = new Blob([content], { type: 'text/plain' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-  
-  ElMessage.success(`当前日志下载成功，共 ${logLines.value.length} 行`)
 }
 
 const loadContainers = async () => {
@@ -913,7 +691,7 @@ const startLogging = () => {
   
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const CONTEXT_PATH = '/ztailog'
-  const wsUrl = `${protocol}//${window.location.hostname}:60501${CONTEXT_PATH}/ws/logs/${props.host.id}`
+  const wsUrl = `${protocol}//${window.location.host}${CONTEXT_PATH}/ws/logs/${props.host.id}`
   ws = new WebSocket(wsUrl)
   
   ws.onopen = () => {
@@ -1154,8 +932,13 @@ const resetAllState = () => {
   k8sNamespaces.value = []
   k8sPods.value = []
   
-  // 清空日志行
+  // 清空日志行（含原始缓存，避免跨主机串台）
   logLines.value = []
+  originalLogLines.value = []
+  nextId = 0
+  filterActive.value = false
+  filterKeyword.value = ''
+  filteredCount.value = 0
   
   // 重置连接状态
   isConnected.value = false
@@ -1235,18 +1018,7 @@ const getPodStatusType = (status) => {
 }
 
 
-// 高亮关键词（在已有高亮基础上添加）
-const highlightKeyword = (text, keyword) => {
-  if (!keyword || !filterActive.value) return text
-  
-  const regex = new RegExp(`(${escapeRegex(keyword)})`, 'gi')
-  return text.replace(regex, '<mark class="keyword-highlight">$1</mark>')
-}
-
-// 转义正则表达式特殊字符
-const escapeRegex = (str) => {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
+// 关键词高亮与正则转义已移到 utils/logHighlight.js
 
 onMounted(() => {
   linesToShow.value = props.logConfig.file || 100
